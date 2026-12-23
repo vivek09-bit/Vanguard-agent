@@ -1,5 +1,16 @@
-flask
+# --- Core ---
 requests
 python-dotenv
+
+# --- Web / entry point (only needed if app.py runs a Flask server) ---
+flask
+
+# --- Google Sheets API (bot/sheets.py) ---
+google-api-python-client
+google-auth
+google-auth-httplib2
+google-auth-oauthclient
+
+# --- JWT / service-account signing (used if sheets.py signs manually) ---
 PyJWT
 cryptography
