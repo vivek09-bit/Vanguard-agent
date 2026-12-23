@@ -65,10 +65,17 @@ class CredibilityStore:
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._lock = threading.Lock()
-        conn = self._conn()
-        conn.executescript(_SCHEMA)
-        conn.commit()
-        conn.close()
+        # Schema init uses a throwaway connection so the per-thread
+        # cached connections (stored in _local) are left open for later
+        # use. Caching-then-closing in __init__ would leave a closed conn
+        # on the init thread, breaking any later _conn() call on that
+        # thread with "Cannot operate on a closed database".
+        init_conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+        try:
+            init_conn.executescript(_SCHEMA)
+            init_conn.commit()
+        finally:
+            init_conn.close()
 
     # -- plumbing -------------------------------------------------------
 
