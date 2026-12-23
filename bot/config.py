@@ -165,15 +165,18 @@ def load_settings() -> Settings:
     if not ycloud_send_path.startswith("/"):
         ycloud_send_path = "/" + ycloud_send_path
 
-    # LLM routing: with OMNIROUTE_API_KEY set, model calls go to the local
-    # OmniRoute router (OpenAI-compatible) instead of DeepSeek direct.
+    # LLM routing (all optional).
+    #   1. If OMNIROUTE_API_KEY is set -> route through the local OmniRoute gateway.
+    #   2. Else if DEEPSEEK_API_KEY is set -> call DeepSeek directly.
+    #   3. Otherwise leave empty; the multi-provider chain (Agnes/Gemini, etc.)
+    #      drives actual model calls, so a missing DeepSeek/OmniRoute key is fine.
     omniroute_key = optional("OMNIROUTE_API_KEY")
     if omniroute_key:
         deepseek_api_key = omniroute_key
         deepseek_base_url = _raw("OMNIR_BASE_URL") or "http://127.0.0.1:20128/v1"
         deepseek_model = _raw("OMNIROUTE_MODEL") or _raw("DEEPSEEK_MODEL") or "auto/chat"
     else:
-        deepseek_api_key = required("DEEPSEEK_API_KEY", "key from platform.deepseek.com")
+        deepseek_api_key = optional("DEEPSEEK_API_KEY") or ""
         deepseek_base_url = _raw("DEEPSEEK_BASE_URL") or "https://api.deepseek.com"
         deepseek_model = _raw("DEEPSEEK_MODEL") or "deepseek-chat"
 

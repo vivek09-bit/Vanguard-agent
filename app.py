@@ -89,6 +89,7 @@ def create_app(settings: Settings | None = None) -> Flask:
         timeout=settings.request_timeout,
     )
 
+    store = Store()
     conversations = ConversationStore(
         store=store,
         max_messages=settings.max_history_messages,
@@ -96,7 +97,6 @@ def create_app(settings: Settings | None = None) -> Flask:
         max_conversations=settings.max_conversations,
     )
     seen = SeenMessages()
-    store = Store()
     reminder_stop = threading.Event()
 
     # Background worker that fires any pending reminder whose due time has

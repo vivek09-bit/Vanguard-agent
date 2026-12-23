@@ -9,7 +9,6 @@ flask
 google-api-python-client
 google-auth
 google-auth-httplib2
-google-auth-oauthclient
 
 # --- JWT / service-account signing (used if sheets.py signs manually) ---
 PyJWT

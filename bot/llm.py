@@ -167,3 +167,60 @@ class LLMClient:
         if not content:
             raise ContentLLMError("Model returned an empty reply.")
         return content
+
+    # -- structured / intent calls ---------------------------------------
+
+    def complete(self, payload: dict[str, Any]) -> str:
+        """Run a raw payload and return the assistant text (no error mapping beyond
+        the standard ``_complete`` behaviour). Exposed so callers can send
+        custom payloads (e.g. a low-temperature JSON-classification request).
+        """
+        return self._complete(payload)
+
+    def classify(self, prompt: str, user_text: str, *, max_tokens: int = 120) -> dict[str, Any]:
+        """A cheap, deterministic JSON-only intent call.
+
+        Sends a two-message request (``prompt`` as system, ``user_text`` as user)
+        at temperature 0 and returns the parsed JSON object. Any failure - bad
+        endpoint, non-JSON, or unparseable - returns ``{}`` so the caller can
+        fall back to its keyword path without crashing the reply.
+        """
+        payload = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": user_text},
+            ],
+        }
+        try:
+            raw = self._complete(payload)
+        except LLMError:
+            return {}
+        return self._parse_json_object(raw)
+
+    @staticmethod
+    def _parse_json_object(raw: str) -> dict[str, Any]:
+        """Best-effort parse of a JSON object that may be wrapped in prose or a
+        ```json fence. Returns ``{}`` when nothing parseable is found."""
+        text = (raw or "").strip()
+        if not text:
+            return {}
+        # Fast path: the whole reply is the object.
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            pass
+        # Slow path: pull the first {...} block out of surrounding text.
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+                return parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                return {}
+        return {}
