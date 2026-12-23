@@ -330,6 +330,85 @@ def _detail_answer(
     return llm.reply(system_prompt, detail_history)
 
 
+def _resolve_detail_topics(
+    llm: "ModelRouter",
+    router_answer: str,
+    customer_text: str,
+) -> list[str]:
+    """Decide which detail topic(s), if any, a customer message maps to.
+
+    Fuses three signals, in order of strength, with a deliberate gate so the
+    grounded detail stage only runs when it is genuinely warranted:
+
+      1. **LLM intent call** - a cheap, top-N failover JSON classification
+         (``intent`` / ``topics`` / ``confidence``) on the *original* text.
+         This is the primary, highest-accuracy signal.
+      2. **Router stage-1 tag** - the ``[DETAIL:*]`` tag the conversational
+         router may have emitted. Treated as *corroboration*, not proof: it
+         only counts when the LLM intent did NOT confidently say "other", so
+         a mistagged small-talk line is not forced into the facts block.
+      3. **Keyword fallback** - the regex cues, used ONLY when no LLM intent
+         is available at all (every top-N entry failed), so a pricing/
+         services/about/booking/contact question is never silently dropped.
+         It is deliberately NOT run when the LLM confidently classified the
+         message - otherwise bare words like "about", "cost" or "book" in a
+         normal sentence would drag chit-chat into the canned facts reply.
+
+    Topic intent (LLM-confident OR tag-corroborated OR keyword-only-when-LLM
+    absent) runs the detail stage and generates a fresh, fact-grounded
+    answer; anything else stays in normal conversation.
+
+    Returns valid topic keys in ``DETAIL_TOPICS`` order (deduped), or ``[]``
+    when no detail stage should run.
+    """
+    valid = list(profile_info.topics())
+
+    # 1) LLM intent (primary, highest accuracy). Never raises; {} when the
+    #    top-N entries all fail (LLM intent unavailable).
+    intent = llm.classify(profile_info.INTENT_PROMPT, customer_text) or {}
+    llm_topics = [t for t in (intent.get("topics") or []) if t in valid]
+    llm_confidence = float(intent.get("confidence") or 0.0)
+    llm_intent_val = intent.get("intent")
+    llm_present = bool(intent)  # an LLM intent classification was available
+    llm_fires = (
+        llm_intent_val in valid
+        and llm_confidence >= profile_info.INTENT_MIN_CONFIDENCE
+    )
+    if llm_fires and not llm_topics:
+        # Dominant intent named but no explicit topics list - use it.
+        llm_topics = [llm_intent_val]
+    if llm_present:
+        logger.info(
+            "[intent] %s: intent=%s conf=%.2f topics=%s",
+            "llm",
+            llm_intent_val,
+            llm_confidence,
+            llm_topics,
+        )
+
+    # LLM confidently said "other" -> strong evidence it is NOT a topic;
+    # that suppresses both the lone-tag and the keyword safety nets.
+    llm_rejects = llm_present and (
+        llm_intent_val == "other"
+        or (llm_intent_val is not None and llm_intent_val not in valid)
+    ) and llm_confidence >= profile_info.INTENT_MIN_CONFIDENCE
+
+    # 2) Router stage-1 tag - corroboration only (a lone tag that the LLM
+    #    confidently rejected is dropped, so mistagged small talk doesn't
+    #    force the facts block).
+    tag_topics = [] if llm_rejects else _router_detail_topics(router_answer)
+
+    # 3) Keyword fallback - only when the LLM intent was unavailable ({}),
+    #    and only when the LLM did not confidently reject the topic.
+    keyword_topics = []
+    if not llm_present and not llm_rejects:
+        keyword_topics = profile_info.detect_topics(customer_text)
+
+    # Union, preserved in DETAIL_TOPICS order.
+    merged = set(llm_topics) | set(tag_topics) | set(keyword_topics)
+    return [t for t in valid if t in merged]
+
+
 def _handle_remind(sender: str, raw: str, store: Store) -> str:
     """Parse ``/remind <time> [note]`` and store a reminder.
 
@@ -605,30 +684,21 @@ def _respond(
 
         # Stage 1 (router) may have decided the user asked about About /
         # Services / Pricing / Booking. In that case it replies with a
-        # [DETAIL:topic] tag instead of the final text. Detect that, fetch
-        # the relevant business facts, and run a focused stage-2 call so the
-        # answer is grounded in exactly those facts.
+        # [DETAIL:topic] tag instead of the final text.
         #
-        # If the router did NOT emit a tag, fall back to keyword detection on
-        # the customer's message so a pricing/services/about/booking/contact
-        # question still gets the grounded detail stage (and the facts land
-        # in history for next time).
-        detail_topics = _router_detail_topics(answer)
-        if not detail_topics:
-            detail_topics = profile_info.detect_topics(text)
-            if detail_topics:
-                logger.info(
-                    "[router] %s: no tag, keyword fallback matched %s",
-                    sender,
-                    detail_topics,
-                )
+        # We now resolve the detail topics with a higher-accuracy, confidence-
+        # gated helper that fuses a cheap LLM intent call, the router's own
+        # [DETAIL:*] tag, and a keyword safety net - so a topic question
+        # reliably reaches the grounded detail stage and a fresh answer is
+        # generated rather than reusing the slim router's conversational text.
+        detail_topics = _resolve_detail_topics(llm, answer, text)
         if detail_topics:
             logger.info(
                 "[router] %s asked about %s -> running detail stage",
                 sender,
                 detail_topics,
             )
-            
+
             # Auto-capture lead intent if the user is asking about booking
             if "booking" in detail_topics:
                 try:

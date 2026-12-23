@@ -243,6 +243,36 @@ def detect_topics(message: str) -> list[str]:
     return found
 
 
+#: Confidence floor (0.0-1.0) at which a detected topic intent triggers the
+#: grounded detail stage. Below this we treat the message as normal
+#: conversation instead of forcing a canned facts reply.
+INTENT_MIN_CONFIDENCE = 0.6
+
+
+#: System prompt for the cheap, deterministic intent-classification call.
+#: The model must reply with a single JSON object and nothing else.
+INTENT_PROMPT = (
+    "You classify the intent of one customer WhatsApp message for a business "
+    "that sells AI chatbots. Decide the SINGLE dominant topic the customer "
+    "is asking about. Judge by MEANING, not by keywords - e.g. 'I need a "
+    "contact form on my site' is about the SERVICES they want, not the "
+    "'contact' topic (how to reach the agency).\n\n"
+    "Reply with ONLY this JSON object - no prose, no markdown fence:\n"
+    '{"intent": "<about|services|pricing|booking|contact|other>",\n'
+    ' "confidence": <number 0.0 to 1.0>,\n'
+    ' "topics": ["<0-2 of: about,services,pricing,booking,contact>"],\n'
+    ' "summary": "<= 10 words: what they are asking>"}\n\n'
+    "Field rules:\n"
+    "- intent: the one dominant topic, or 'other' for greetings, small talk, "
+    "lead details, or anything not about the five topics.\n"
+    "- topics: 0-2 topics when more than one applies; empty list when intent is 'other'.\n"
+    "- confidence: how sure you are (0.0-1.0). Be honest - when the message "
+    "is ambiguous or off-topic, use 'other' or a low confidence.\n"
+    "- Mirror the customer's language only in 'summary'; all other values use "
+    "the exact enum strings above."
+)
+
+
 def all_content() -> dict[str, str]:
     """Return a copy of the full content map (for tests / the /info command)."""
     return dict(CONTENT)

@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from typing import Any
 
 from .credibility import CredibilityStore
 from .llm import (
@@ -212,3 +213,36 @@ class ModelRouter:
     def _select(self, entry_ids: list[str]) -> list[tuple[str, float]]:
         """Credibility-ordered candidates (public helper for tests/health)."""
         return self.credibility.select(entry_ids)
+
+    # -- structured intent call ------------------------------------------
+
+    #: How many top-credibility entries to try for the cheap intent call
+    #: before giving up. The intent call is tiny (small prompt, low
+    #: max_tokens, temp=0), so a single dead entry shouldn't cost the
+    #: highest-accuracy signal for every subsequent message.
+    _CLASSIFY_FAILOVER_DEPTH = 3
+
+    def classify(self, prompt: str, user_text: str) -> dict[str, Any]:
+        """Cheap intent classification across the top-N highest-credibility
+        entries. A tiny, deterministic call that should not burn the whole
+        round-robin chain, but *can* fall over the top few on transient /
+        auth failures so a single dead key doesn't silently degrade the
+        intent signal for every subsequent message.
+
+        Returns the first successfully parsed JSON object; ``{}`` when no
+        entry in the top-N produces a parseable result (e.g. all 401/400 or
+        empty). Callers treat ``{}`` as "no LLM intent available" and fall
+        back to their safety-net path (router tag + keyword).
+        """
+        if not self._entries:
+            return {}
+        order = self.credibility.select([e.entry_id for e in self._entries])
+        candidates = [eid for eid, _ in order[: self._CLASSIFY_FAILOVER_DEPTH]]
+        for entry_id in candidates:
+            entry_client = self._clients.get(entry_id)
+            if entry_client is None:
+                continue
+            result = entry_client.client.classify(prompt, user_text)
+            if result:
+                return result
+        return {}
