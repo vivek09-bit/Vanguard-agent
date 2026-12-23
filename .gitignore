@@ -1,6 +1,12 @@
 # Secrets
 .env
 
+# SQLite data (created at runtime, not committed)
+data/
+*.db
+*.db-wal
+*.db-shm
+
 # Virtual environment
 wbot/
 .venv/

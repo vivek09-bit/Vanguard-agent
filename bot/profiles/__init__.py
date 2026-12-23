@@ -7,12 +7,22 @@ profile is picked by the ``CLIENT_PROFILE`` env var (default ``my_service``).
 from __future__ import annotations
 
 from .base import BaseProfile
+from .info import CONTENT, ROUTER_SYSTEM_PROMPT
 
 
 class MyServiceProfile(BaseProfile):
-    """Starter profile for a single personal service.
+    """Sales-pitch profile for automation services sold to businesses.
 
-    Replace the prompt / name / commands with your own service details.
+    Services pitched:
+      - WhatsApp / Instagram chatbots for businesses
+      - Lead qualification (capture + qualify inbound leads)
+      - FAQ automation
+      - Appointment booking against a calendar block
+
+    The bot's job is to (a) pitch these to a business owner, (b) qualify the
+    lead (who they are, what they need, budget/timeline), and (c) move them
+    to the next step (a demo call / booking). All details collected here are
+    handed to the persistence layer so they can be stored in the DB later.
     """
 
     @property
@@ -21,24 +31,43 @@ class MyServiceProfile(BaseProfile):
 
     @property
     def display_name(self) -> str:
-        return "My Service Assistant"
+        return "Automation Assistant"
 
     @property
     def default_system_prompt(self) -> str:
-        return (
-            "You are the WhatsApp assistant for a personal service business.\n"
-            "You answer questions about the services offered, pricing, availability "
-            "and how to book. Keep replies short (2-4 sentences) and friendly.\n"
-            "Use light WhatsApp formatting only. Never invent prices or availability "
-            "you were not told.\n"
-            "EDIT THIS PROMPT to describe your actual service."
-        )
+        # The main LLM only carries the slim router persona. The detailed
+        # About / Services / Pricing / Booking text lives in bot/profiles/
+        # info.py and is injected into a SECOND, focused detail call only
+        # when the router decides the user asked about one of those topics.
+        return ROUTER_SYSTEM_PROMPT
 
     @property
     def custom_commands(self) -> dict:
         return {
-            "/services": "Our services: (edit me to list your services)",
-            "/hours": "We are open Mon-Sat, 9am-8pm. (edit me)",
+            "/about": CONTENT["about"],
+            "/services": (
+                "We build automation that saves your team hours every day:\n"
+                + CONTENT["services"]
+                + "\n\nTell me which one you care about most, or /book for a call."
+            ),
+            "/pricing": (
+                CONTENT["pricing"]
+                + "\n\nSend /book and I'll get the founder to confirm your exact quote."
+            ),
+            "/book": (
+                CONTENT["booking"]
+            ),
+            "/contact": (
+                CONTENT["contact"]
+                + "\n\nPrefer a quick chat? Send /book and I'll set up a call."
+            ),
+            "/lead": (
+                "Let's capture your details so the founder can reach out. "
+                "Send:\n"
+                "/lead <business name> | <what you want: bot / leads / FAQ / booking> | <budget range>\n"
+                "Example: /lead Sharma Salon | bot | ₹5-10k/mo\n"
+                "All details are stored securely and reviewed within 24h."
+            ),
         }
 
 

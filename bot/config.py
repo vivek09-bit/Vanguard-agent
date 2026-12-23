@@ -85,6 +85,11 @@ class Settings:
     request_timeout: float
     log_level: str
 
+    # Google Sheets sync (optional - leave blank to disable)
+    google_sheets_spreadsheet_id: str   # "" = sync disabled
+    google_sheets_sa_path: str          # path to service-account JSON
+    sheets_sync_interval: int          # seconds between sync polls
+
 
 def _raw(name: str) -> str | None:
     """Return a trimmed environment value, or ``None`` when it is empty."""
@@ -176,6 +181,12 @@ def load_settings() -> Settings:
     # keys are filled in. YCloud's signature scheme is not yet wired in.
     require_signature = _bool("REQUIRE_SIGNATURE", default=False)
 
+    # Google Sheets sync – all three optional; leaving spreadsheet ID blank
+    # means the sync loop is not started (the module still imports cleanly).
+    google_sheets_spreadsheet_id = _raw("GOOGLE_SHEETS_SPREADSHEET_ID") or ""
+    google_sheets_sa_path = _raw("GOOGLE_SHEETS_SA_PATH") or "data/sheets-sa.json"
+    sheets_sync_interval = _int("SHEETS_SYNC_INTERVAL", 60)
+
     max_history_messages = _int("MAX_HISTORY_MESSAGES", 20)
     if max_history_messages < 2:
         problems.append("  - MAX_HISTORY_MESSAGES must be at least 2 (otherwise replies have no memory)")
@@ -195,7 +206,10 @@ def load_settings() -> Settings:
 
     client_profile_name = (_raw("CLIENT_PROFILE") or "my_service").strip().lower()
 
-    system_prompt = _raw("SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT
+    # Empty when unset -> app.py falls back to the active profile's own
+    # system prompt (e.g. the two-stage router persona). Setting SYSTEM_PROMPT
+    # in .env overrides the profile prompt explicitly.
+    system_prompt = _raw("SYSTEM_PROMPT") or ""
 
     return Settings(
         client_profile=client_profile_name,
@@ -218,6 +232,9 @@ def load_settings() -> Settings:
         port=port,
         request_timeout=_float("REQUEST_TIMEOUT", 30.0),
         log_level=(_raw("LOG_LEVEL") or "INFO").upper(),
+        google_sheets_spreadsheet_id=google_sheets_spreadsheet_id,
+        google_sheets_sa_path=google_sheets_sa_path,
+        sheets_sync_interval=sheets_sync_interval,
     )
 
 

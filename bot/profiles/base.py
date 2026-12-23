@@ -55,7 +55,7 @@ class BaseProfile(ABC):
     def fallback_text(self) -> str:
         """Text returned if the LLM cannot be reached."""
         return (
-            "Sorry, I couldn't reach my brain just now 🤖💤 "
+            "Sorry, I couldn't reach my brain just now 💤 "
             "Please send that again in a moment."
         )
 

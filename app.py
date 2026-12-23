@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 import threading
 import time
@@ -24,10 +25,21 @@ from typing import Any
 from flask import Flask, Response, jsonify, request
 
 from bot.config import ConfigError, Settings, load_settings
-from bot.llm import LLMClient, LLMError
+from bot.credibility import CredibilityStore
+from bot.llm import LLMError
 from bot.memory import ConversationStore, SeenMessages
+from bot.modelconfig import load_router_settings
+from bot.router import AllProvidersError, ModelRouter
 from bot.profiles import BaseProfile, get_profile
+from bot.profiles import info as profile_info
+from bot.store import Store, reminder_loop
 from bot.whatsapp import YCloudClient, YCloudError
+
+try:
+    from bot.sheets import _ServiceAccountAuth, sheets_sync_loop
+except ImportError:  # google-auth / PyJWT not installed yet
+    _ServiceAccountAuth = None  # type: ignore
+    sheets_sync_loop = None  # type: ignore
 
 logger = logging.getLogger("whatsappbot")
 
@@ -57,21 +69,72 @@ def create_app(settings: Settings | None = None) -> Flask:
         timeout=settings.request_timeout,
     )
 
-    llm = LLMClient(
-        api_key=settings.deepseek_api_key,
-        base_url=settings.deepseek_base_url,
-        model=settings.deepseek_model,
-        timeout=settings.request_timeout,
+    # Multi-provider / multi-key / multi-model routing with credibility
+    # scoring. Falls over keys, then providers, on failure; a down provider
+    # is skipped fast via its score, and scores self-heal after 24h.
+    router_settings = load_router_settings()
+    credibility = CredibilityStore(
+        router_settings.db_path,
+        gain=router_settings.cred_gain,
+        transient_hit=router_settings.cred_transient_hit,
+        auth_hit=router_settings.cred_auth_hit,
+        skip_threshold=router_settings.cred_skip_threshold,
+        reset_after_hours=router_settings.cred_reset_after_hours,
+    )
+    llm = ModelRouter(
+        router_settings,
+        credibility=credibility,
         max_tokens=settings.max_reply_tokens,
         temperature=settings.temperature,
+        timeout=settings.request_timeout,
     )
 
     conversations = ConversationStore(
+        store=store,
         max_messages=settings.max_history_messages,
         ttl_seconds=settings.session_ttl_seconds,
         max_conversations=settings.max_conversations,
     )
     seen = SeenMessages()
+    store = Store()
+    reminder_stop = threading.Event()
+
+    # Background worker that fires any pending reminder whose due time has
+    # passed (within the 24-hour WhatsApp window).
+    threading.Thread(
+        target=reminder_loop,
+        args=(store, _make_send_fn(whatsapp)),
+        kwargs={"stop_event": reminder_stop},
+        name="reminder-loop",
+        daemon=True,
+    ).start()
+
+    # Optional Google Sheets sync worker - only started when a spreadsheet ID
+    # is configured. The unsynced flag keeps rows queued across restarts.
+    sheets_stop = threading.Event()
+    if settings.google_sheets_spreadsheet_id and _ServiceAccountAuth and sheets_sync_loop:
+        try:
+            sheets_auth = _ServiceAccountAuth(settings.google_sheets_sa_path)
+            threading.Thread(
+                target=sheets_sync_loop,
+                args=(store, sheets_auth, settings.google_sheets_spreadsheet_id),
+                kwargs={
+                    "interval": settings.sheets_sync_interval,
+                    "stop_event": sheets_stop,
+                },
+                name="sheets-sync-loop",
+                daemon=True,
+            ).start()
+            logger.info(
+                "[sheets] sync loop started (spreadsheet=%s..., interval=%ds)",
+                settings.google_sheets_spreadsheet_id[:8],
+                settings.sheets_sync_interval,
+            )
+        except FileNotFoundError as exc:
+            logger.warning("[sheets] SA key missing, sheets sync disabled: %s", exc)
+    else:
+        logger.info("[sheets] sync disabled (no spreadsheet ID or deps missing)")
+
     started_at = time.time()
 
     app = Flask(__name__)
@@ -104,6 +167,13 @@ def create_app(settings: Settings | None = None) -> Flask:
                 "model": settings.deepseek_model,
                 "uptime_seconds": round(time.time() - started_at, 1),
                 "signature_check": settings.require_signature,
+                # Per-entry credibility state: which key/model is hot, which
+                # is suppressed, and when each last succeeded or failed.
+                "model_router": {
+                    "key_policy": router_settings.key_policy,
+                    "entries": [e.label for e in llm._entries],
+                    "credibility": credibility.snapshot(),
+                },
                 **conversations.stats(),
             }
         )
@@ -130,6 +200,11 @@ def create_app(settings: Settings | None = None) -> Flask:
         if payload is None:
             logger.warning("Rejected a webhook call with a non-JSON body.")
             return Response("bad request", status=400)
+
+        # Silently ignore YCloud's status-update webhooks (sent / delivered).
+        # These confirm delivery but require no bot action.
+        if payload.get("type") == "whatsapp.message.updated":
+            return Response("ok", status=200)
 
         details = _inbound_messages(payload)
         if (
@@ -166,7 +241,7 @@ def create_app(settings: Settings | None = None) -> Flask:
             # Answer off-thread so we return 200 immediately.
             threading.Thread(
                 target=_respond,
-                args=(settings, profile, whatsapp, llm, conversations, sender, message_id, text),
+                args=(settings, profile, whatsapp, llm, conversations, store, sender, message_id, text),
                 name=f"reply-{sender}",
                 daemon=True,
             ).start()
@@ -181,12 +256,266 @@ def create_app(settings: Settings | None = None) -> Flask:
 # ---------------------------------------------------------------------------
 
 
+def _make_send_fn(whatsapp: YCloudClient):
+    """Adapt ``YCloudClient.send_text`` to the ``(phone, text)`` signature the
+    reminder worker expects."""
+
+    def _send(phone: str, text: str) -> None:
+        whatsapp.send_text(phone, text)
+
+    return _send
+
+
+def _save_conversation(store: Store, sender: str, text: str, answer: str) -> None:
+    """Record the just-finished exchange (Option A: facts we already have).
+
+    Never raises - a persistence hiccup must not break the reply.
+    """
+    try:
+        store.save_conversation(
+            sender,
+            last_user_msg=text,
+            last_bot_reply=answer,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.error("[store] failed to save conversation for %s: %s", sender, exc)
+
+
+_DETAIL_TAG_RE = re.compile(r"\[DETAIL:([a-z_]+)\]", re.IGNORECASE)
+
+
+def _router_detail_topics(router_text: str) -> list[str]:
+    """Extract the [DETAIL:topic] tags the router emitted, in order.
+
+    Returns an empty list when the router answered normally (no tag), in which
+    case the caller uses ``router_text`` as the final reply. Unknown topics
+    are dropped so the detail prompt never receives an empty block.
+    """
+    valid = set(profile_info.topics())
+    topics: list[str] = []
+    for match in _DETAIL_TAG_RE.finditer(router_text or ""):
+        topic = match.group(1).strip().lower()
+        if topic in valid and topic not in topics:
+            topics.append(topic)
+    return topics
+
+
+def _detail_answer(
+    llm: "ModelRouter",
+    settings: Settings,
+    topics: list[str],
+    customer_message: str,
+    history: list[dict[str, str]],
+) -> str:
+    """Second-stage call: answer with the specific business facts injected.
+
+    The router (stage 1) decided the user asked about About/Services/Pricing/
+    Booking. Here we build a focused prompt that carries ONLY the relevant
+    content block (from ``bot/profiles/info.py``) plus the established
+    conversation, so the model answers grounded in that block instead of the
+    slim router persona.
+    """
+    system_prompt, detail_user_msg = profile_info.detail_prompt_for(
+        topics, customer_message
+    )
+    # Keep recent context so the reply matches the established tone and
+    # names, but lead with the focused facts.
+    detail_history = history[-6:]
+    detail_history.append({"role": "user", "content": detail_user_msg})
+    logger.info(
+        "[detail] topics=%s: calling detail prompt with %d history msgs",
+        topics,
+        len(detail_history),
+    )
+    return llm.reply(system_prompt, detail_history)
+
+
+def _handle_remind(sender: str, raw: str, store: Store) -> str:
+    """Parse ``/remind <time> [note]`` and store a reminder.
+
+    Times are relative to the conversation start. Anything within 24h is
+    auto-fired by the reminder worker; anything later is stored ``pending``
+    for you to review (the bot cannot message a customer past the 24h window
+    without a pre-approved template, so it deliberately does not fire it).
+    """
+    import re
+    from datetime import datetime, timedelta
+
+    # Strip the command word and leading space.
+    args = raw[len("/remind"):].strip()
+    parts = args.split(None, 1)
+    if not parts:
+        return (
+            "Usage: /remind <when> [note]\n"
+            "e.g. /remind 2h call about the quote\n"
+            "e.g. /remind tomorrow follow up"
+        )
+
+    when_text = parts[0].lower()
+    note = parts[1].strip() if len(parts) > 1 else ""
+
+    now = datetime.utcnow()
+    due = _parse_relative_time(when_text, now)
+    if due is None:
+        return (
+            "I didn't understand the time. Use e.g. '30m', '2h', 'today', "
+            "'tomorrow', or 'this week'."
+        )
+
+    is_within_24h = (due - now) <= timedelta(hours=24)
+    due_iso = due.isoformat(timespec="seconds")
+    reminder_id = store.add_reminder(sender, due_iso, note)
+
+    if is_within_24h:
+        return (
+            f"✅ Noted - I'll remind you at {due.strftime('%H:%M')}. "
+            f"(reminder #{reminder_id})"
+        )
+    # Past 24h: stored but NOT auto-sent (no template in place yet).
+    return (
+        f"📝 Stored reminder #{reminder_id} for {due.strftime('%d %b %H:%M')} "
+        f"- it's past the 24h window, so I'll flag it for you to send manually."
+    )
+
+
+def _parse_relative_time(text: str, now: datetime):
+    """Best-effort parse of common relative time phrases. Returns None if unknown."""
+    import re
+    from datetime import timedelta
+
+    text = text.strip()
+    m = re.match(r"^(\d+)\s*(m|min|mins|minutes)$", text)
+    if m:
+        return now + timedelta(minutes=int(m.group(1)))
+    m = re.match(r"^(\d+)\s*(h|hr|hrs|hours)$", text)
+    if m:
+        return now + timedelta(hours=int(m.group(1)))
+    if text in {"today", "tonight"}:
+        return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=6)
+    if text in {"tomorrow", "tmrw", "tomrrow"}:
+        return (now + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+    if text in {"this week", "next week", "week"}:
+        return now + timedelta(days=7)
+    m = re.match(r"^(\d+)\s*(d|day|days)$", text)
+    if m:
+        return now + timedelta(days=int(m.group(1)))
+    return None
+
+
+def _list_reminders_text(store: Store) -> str:
+    """Render pending reminders for the /reminders command."""
+    rows = store.pending_reminders(limit=20)
+    if not rows:
+        return "No pending reminders right now. Use /remind <time> [note] to add one."
+    lines = ["*Pending reminders* 📝", ""]
+    for r in rows:
+        note = f" - {r['message']}" if r.get("message") else ""
+        lines.append(f"#{r['id']} {r['sender']} due {r['due_at']}{note}")
+    lines.append("\nSend each one manually (they're past the 24h window) or mark them done in the DB.")
+    return "\n".join(lines)
+
+
+def _list_conversations_text(store: Store) -> str:
+    """Render the most recent saved conversations for the /conversations command."""
+    rows = store.list_conversations(limit=10)
+    if not rows:
+        return "No conversations saved yet."
+    lines = ["*Recent conversations* 💬", ""]
+    for c in rows:
+        when = (c.get("created_at") or "")[:16]
+        last = (c.get("last_user_msg") or "")[:60]
+        lines.append(f"{c['sender']} ({when})\n  asked: {last}")
+    return "\n".join(lines)
+
+
+def _list_leads_text(store: Store) -> str:
+    """Render the most recent qualified leads for the /leads command."""
+    rows = store.list_leads(limit=10)
+    if not rows:
+        return "No leads captured yet. Use /lead to start."
+    lines = ["*Recent leads* 📇", ""]
+    for lead in rows:
+        when = (lead.get("created_at") or "")[:16]
+        biz = lead.get("business_name") or "—"
+        wants = lead.get("interested_in") or "unspecified"
+        budget = f" | budget: {lead['budget']}" if lead.get("budget") else ""
+        urgency = f" | {lead['urgency']}" if lead.get("urgency") else ""
+        lines.append(
+            f"#{lead['id']} {lead['sender']} ({when})\n"
+            f"  {biz} → {wants}{budget}{urgency}"
+        )
+    return "\n".join(lines)
+
+
+def _handle_sync(store: Store, settings: Settings) -> str:
+    """Trigger a one-shot Google Sheets sync; report what happened."""
+    if not settings.google_sheets_spreadsheet_id or not _ServiceAccountAuth:
+        return "Google Sheets sync is not configured. Set GOOGLE_SHEETS_SPREADSHEET_ID in .env to enable it."
+
+    try:
+        from bot.sheets import _ServiceAccountAuth as _Auth, sync_conversations, sync_leads
+
+        auth = _Auth(settings.google_sheets_sa_path)
+        leads_written = sync_leads(store, auth, settings.google_sheets_spreadsheet_id)
+        convs_written = sync_conversations(store, auth, settings.google_sheets_spreadsheet_id)
+
+        parts = []
+        if leads_written:
+            parts.append(f"{leads_written} leads")
+        if convs_written:
+            parts.append(f"{convs_written} conversations")
+        if parts:
+            return f"✅ Synced: {' + '.join(parts)} → Google Sheets."
+        return "✅ Nothing to sync - all rows are already in Google Sheets."
+    except Exception as exc:
+        logger.error("[sync] manual sync failed: %s", exc)
+        return f"⚠️ Sync failed: {exc}. Check the service-account key and spreadsheet sharing."
+
+
+def _handle_lead(sender: str, raw: str, store: Store) -> str:
+    """Capture a sales lead from ``/lead <business> | <want> | <budget>``.
+
+    Fields are optional; any missing ones are stored as ``""``. The raw
+    message is kept in ``notes`` so you can review how the lead phrased it.
+    """
+    args = raw[len("/lead"):].strip()
+    # Split on the pipe character, trimming each field.
+    fields = [f.strip() for f in args.split("|")] if args else []
+    # Pad up to three slots.
+    business_name = fields[0] if len(fields) > 0 else ""
+    interested_in = fields[1] if len(fields) > 1 else ""
+    budget = fields[2] if len(fields) > 2 else ""
+
+    if not args:
+        return (
+            "Send your details like this:\n"
+            "/lead <business name> | <what you want: bot / leads / FAQ / booking> | <budget range>\n"
+            "Example: /lead Sharma Salon | bot | ₹5-10k/mo"
+        )
+
+    lead_id = store.save_lead(
+        sender,
+        business_name=business_name or "—",
+        interested_in=interested_in or "unspecified",
+        budget=budget,
+        urgency="captured",
+        notes=f"raw: {args}",
+    )
+    return (
+        f"Thanks, I've noted {business_name or sender} "
+        f"interested in {interested_in or 'our services'}"
+        + (f" (budget {budget})" if budget else "")
+        + f". Captured as lead #{lead_id}. The founder will reach out within 24 hours."
+    )
+
+
 def _respond(
     settings: Settings,
     profile: BaseProfile,
     whatsapp: YCloudClient,
-    llm: LLMClient,
+    llm: "ModelRouter",
     conversations: ConversationStore,
+    store: Store,
     sender: str,
     message_id: str,
     text: str | None,
@@ -213,6 +542,41 @@ def _respond(
             whatsapp.send_text(sender, profile.help_text)
             return
 
+        # /remind <time> [note] - store a follow-up reminder.
+        # If it falls within 24h of now the worker will fire it automatically;
+        # otherwise it is stored as "pending" so you can review it.
+        if command.startswith("/remind"):
+            resp = _handle_remind(sender, text, store)
+            whatsapp.send_text(sender, resp)
+            return
+
+        # /reminders - list pending (unfired) reminders you can act on.
+        if command == "/reminders":
+            whatsapp.send_text(sender, _list_reminders_text(store))
+            return
+
+        # /conversations - show the last few saved chats.
+        if command == "/conversations":
+            whatsapp.send_text(sender, _list_conversations_text(store))
+            return
+
+        # /lead <business> | <want> | <budget> - capture a sales lead to the DB.
+        if command.startswith("/lead "):
+            resp = _handle_lead(sender, text, store)
+            whatsapp.send_text(sender, resp)
+            return
+
+        # /leads - show recent captured leads.
+        if command == "/leads":
+            whatsapp.send_text(sender, _list_leads_text(store))
+            return
+
+        # /sync - force an immediate Google Sheets sync (or report status).
+        if command == "/sync":
+            resp = _handle_sync(store, settings)
+            whatsapp.send_text(sender, resp)
+            return
+
         # Profile custom commands (e.g. /services, /hours) - answered without
         # calling the model.
         if command in profile.custom_commands:
@@ -224,19 +588,75 @@ def _respond(
 
         history = conversations.history(sender)
         history.append({"role": "user", "content": text})
-        logger.info("[model] %s: calling %s with %d history messages", sender, settings.deepseek_model, len(history))
+        logger.info("[model] %s: calling router with %d history messages", sender, len(history))
 
+        # Profile prompt is the default (the slim two-stage router persona for
+        # my_service); SYSTEM_PROMPT in .env, when set, overrides it.
+        router_prompt = settings.system_prompt or profile.default_system_prompt
         started = time.time()
         try:
-            answer = llm.reply(settings.system_prompt, history)
-        except LLMError as exc:
+            # Multi-provider router: walks keys -> providers in credibility
+            # order, falling over on failure; records outcomes for scoring.
+            answer = llm.reply(router_prompt, history)
+        except (LLMError, AllProvidersError) as exc:
             logger.error("[model] FAILED for %s after %.1fs: %s", sender, time.time() - started, exc)
             whatsapp.send_text(sender, profile.fallback_text)
             return
 
+        # Stage 1 (router) may have decided the user asked about About /
+        # Services / Pricing / Booking. In that case it replies with a
+        # [DETAIL:topic] tag instead of the final text. Detect that, fetch
+        # the relevant business facts, and run a focused stage-2 call so the
+        # answer is grounded in exactly those facts.
+        #
+        # If the router did NOT emit a tag, fall back to keyword detection on
+        # the customer's message so a pricing/services/about/booking/contact
+        # question still gets the grounded detail stage (and the facts land
+        # in history for next time).
+        detail_topics = _router_detail_topics(answer)
+        if not detail_topics:
+            detail_topics = profile_info.detect_topics(text)
+            if detail_topics:
+                logger.info(
+                    "[router] %s: no tag, keyword fallback matched %s",
+                    sender,
+                    detail_topics,
+                )
+        if detail_topics:
+            logger.info(
+                "[router] %s asked about %s -> running detail stage",
+                sender,
+                detail_topics,
+            )
+            
+            # Auto-capture lead intent if the user is asking about booking
+            if "booking" in detail_topics:
+                try:
+                    store.save_lead(
+                        sender,
+                        business_name="Unknown (from /booking)",
+                        interested_in="Discovery Call",
+                        urgency="booking_intent",
+                        notes=f"User asked about booking a call: '{text}'"
+                    )
+                    logger.info("[lead] Auto-captured booking intent from %s", sender)
+                except Exception as e:
+                    logger.warning("[lead] Failed to capture booking intent: %s", e)
+
+            try:
+                answer = _detail_answer(
+                    llm, settings, detail_topics, text, conversations.history(sender)
+                )
+            except (LLMError, AllProvidersError) as exc:
+                logger.error("[detail] FAILED for %s: %s", sender, exc)
+                answer = profile.fallback_text
+
         conversations.extend(sender, [{"role": "user", "content": text}, {"role": "assistant", "content": answer}])
         logger.info("[model] OK for %s in %.1fs -> %d-char reply", sender, time.time() - started, len(answer))
         whatsapp.send_text(sender, answer)
+
+        # Persist the exchange so it survives a restart and can be followed up on.
+        _save_conversation(store, sender, text, answer)
 
     except YCloudError as exc:
         logger.error("[ycloud] COULD NOT REPLY to %s: %s", sender, exc)

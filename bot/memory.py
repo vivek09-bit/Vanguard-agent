@@ -11,7 +11,10 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from typing import Iterable
+from typing import Iterable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .store import Store
 
 Message = dict[str, str]
 
@@ -27,21 +30,31 @@ class ConversationStore:
 
     def __init__(
         self,
+        store: Store,
         *,
         max_messages: int = 20,
         ttl_seconds: int = 3 * 60 * 60,
         max_conversations: int = 1000,
     ) -> None:
+        self.store = store
         self.max_messages = max(2, max_messages)
         self.ttl_seconds = max(0, ttl_seconds)
         self.max_conversations = max(1, max_conversations)
         self._chats: OrderedDict[str, tuple[float, list[Message]]] = OrderedDict()
+        # Per-chat detected reply language (e.g. "Hinglish", "Hindi", "English").
+        # Survives history trimming; cleared on reset, forgotten on restart.
+        self._languages: dict[str, str] = {}
         self._lock = threading.Lock()
 
     def history(self, chat_id: str) -> list[Message]:
         """Return a copy of the stored history for ``chat_id`` (oldest first)."""
         with self._lock:
             self._purge()
+            if chat_id not in self._chats:
+                # Lazy load from DB
+                history = self.store.load_history(chat_id, limit=self.max_messages)
+                self._chats[chat_id] = (time.time(), history)
+
             entry = self._chats.get(chat_id)
             if entry is None:
                 return []
@@ -61,6 +74,11 @@ class ConversationStore:
             self._purge()
             _, history = self._chats.get(chat_id, (0.0, []))
             history.extend(new_messages)
+            
+            # Persist to DB
+            for msg in new_messages:
+                self.store.save_message(chat_id, msg["role"], msg["content"])
+
             # Trim in whole turns so a "user" message is never orphaned from its reply.
             while len(history) > self.max_messages:
                 history.pop(0)
@@ -71,10 +89,29 @@ class ConversationStore:
             while len(self._chats) > self.max_conversations:
                 self._chats.popitem(last=False)
 
+            # Persist to DB
+            for msg in new_messages:
+                self.store.save_history_message(chat_id, msg["role"], msg["content"])
+
     def clear(self, chat_id: str) -> None:
-        """Forget a single conversation."""
+        """Forget a single conversation (and its detected language)."""
         with self._lock:
             self._chats.pop(chat_id, None)
+            self._languages.pop(chat_id, None)
+            self.store.clear_history(chat_id)
+
+    def set_language(self, chat_id: str, language: str) -> None:
+        """Store the detected reply language for ``chat_id`` (e.g. 'Hinglish')."""
+        value = (language or "").strip()
+        if not value:
+            return
+        with self._lock:
+            self._languages[chat_id] = value
+
+    def get_language(self, chat_id: str) -> str:
+        """Return the stored reply language for ``chat_id``, or '' if unset."""
+        with self._lock:
+            return self._languages.get(chat_id, "")
 
     def stats(self) -> dict[str, int]:
         """Small snapshot for the /health endpoint."""

@@ -15,7 +15,52 @@ logger = logging.getLogger(__name__)
 
 
 class LLMError(RuntimeError):
-    """Raised when the model could not produce a reply (message is user-safe)."""
+    """Base error for all model failures (message is user-safe to log).
+
+    Subclasses carry a ``category`` the ModelRouter uses to decide whether
+    to retry the same entry, fall through to the next entry/provider, or
+    stop the chain entirely:
+
+    - ``transient``  - 429 / 5xx / timeout / network: retry, then fall through
+    - ``auth``       - 401 / 403: big credibility hit, fall through (skip-fast)
+    - ``bad_request``- 400: fall through ONLY when it's a context/token overflow
+    - ``content``    - empty / unparseable response: fall through
+    """
+
+    category: str = "transient"
+
+    def __init__(self, message: str, *, category: str | None = None) -> None:
+        super().__init__(message)
+        if category:
+            self.category = category
+
+
+class TransientLLMError(LLMError):
+    """429 / 5xx / timeout / network reset - retry this entry, then fall through."""
+
+    category = "transient"
+
+
+class AuthLLMError(LLMError):
+    """401 / 403 - the key is bad or quota-exhausted at the auth layer."""
+
+    category = "auth"
+
+
+class RequestLLMError(LLMError):
+    """400 bad request. ``overflow=True`` means context/token limit (fall through)."""
+
+    category = "bad_request"
+
+    def __init__(self, message: str, *, overflow: bool = False) -> None:
+        super().__init__(message, category="bad_request")
+        self.overflow = overflow
+
+
+class ContentLLMError(LLMError):
+    """The endpoint answered but gave no usable content."""
+
+    category = "content"
 
 
 class LLMClient:
@@ -88,22 +133,37 @@ class LLMClient:
                 timeout=self.timeout,
             )
         except requests.RequestException as exc:
-            raise LLMError(f"Could not reach the model endpoint: {exc}") from exc
+            raise TransientLLMError(f"Could not reach the model endpoint: {exc}") from exc
 
         if not response.ok:
-            raise LLMError(f"Model endpoint returned HTTP {response.status_code}: {response.text[:300]}")
+            status = response.status_code
+            snippet = response.text[:300]
+            if status in (401, 403):
+                raise AuthLLMError(f"Model endpoint rejected auth (HTTP {status}): {snippet}")
+            if status == 400:
+                overflow = any(
+                    marker in snippet.lower()
+                    for marker in ("context", "token", "too long", "maximum", "exceed")
+                )
+                raise RequestLLMError(
+                    f"Model endpoint rejected request (HTTP 400): {snippet}",
+                    overflow=overflow,
+                )
+            raise TransientLLMError(f"Model endpoint returned HTTP {status}: {snippet}")
 
         try:
             data = response.json()
         except ValueError as exc:
-            raise LLMError("Model endpoint returned non-JSON.") from exc
+            raise ContentLLMError("Model endpoint returned non-JSON.") from exc
 
         try:
             choice = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise LLMError(f"Unexpected model response shape: {json.dumps(data)[:300]}") from exc
+            raise ContentLLMError(
+                f"Unexpected model response shape: {json.dumps(data)[:300]}"
+            ) from exc
 
         content = (choice.get("content") or "").strip()
         if not content:
-            raise LLMError("Model returned an empty reply.")
+            raise ContentLLMError("Model returned an empty reply.")
         return content

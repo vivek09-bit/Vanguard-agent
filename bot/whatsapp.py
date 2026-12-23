@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 #: WhatsApp rejects text bodies longer than this.
 MAX_TEXT_LENGTH = 4096
 
+#: Long answers are sent as one WhatsApp message per paragraph so a wall of
+#: text never reaches the phone in a single bubble (mobile readability).
+_SPLIT_PARAGRAPH_LIMIT = 250
+
 #: Status codes that are worth retrying.
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 
@@ -59,6 +63,51 @@ def split_text(text: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
     if remaining:
         chunks.append(remaining)
     return chunks
+
+
+def to_messages(text: str) -> list[str]:
+    """Break a reply into one WhatsApp message per paragraph.
+
+    The reply is first hard-split on the API limit (``split_text``), then each
+    part is broken into paragraphs at ``\\n\\n`` (falling back to single
+    ``\\n`` when there are none). Consecutive paragraphs are packed into one
+    WhatsApp message until that message would exceed
+    ``_SPLIT_PARAGRAPH_LIMIT`` characters, so a big section like pricing
+    lands as a few tidy messages instead of one scroll.
+
+    Used by :meth:`YCloudClient.send_text` so callers never need to split
+    answers themselves.
+    """
+    parts = split_text(text, MAX_TEXT_LENGTH)
+    if not parts:
+        return []
+
+    messages: list[str] = []
+    for part in parts:
+        # Prefer double-newline paragraphs; fall back to single lines.
+        paragraphs = [p.strip() for p in part.split("\n\n") if p.strip()]
+        if len(paragraphs) <= 1:
+            paragraphs = [ln for ln in part.split("\n") if ln.strip()]
+
+        # Pack consecutive paragraphs into one message until adding the next
+        # would make it a wall of text.
+        buf: list[str] = []
+        length = 0
+        for para in paragraphs:
+            if buf:
+                # Would adding this paragraph (plus its separator) overflow?
+                if length + 2 + len(para) > _SPLIT_PARAGRAPH_LIMIT:
+                    messages.append("\n\n".join(buf))
+                    buf, length = [], 0
+                else:
+                    buf.append(para)
+                    length += 2 + len(para)
+            else:
+                buf.append(para)
+                length = len(para)
+        if buf:
+            messages.append("\n\n".join(buf))
+    return [m for m in messages if m]
 
 
 def _normalize_phone(phone: str) -> str:
@@ -130,15 +179,19 @@ class YCloudClient:
     # -- public API ------------------------------------------------------
 
     def send_text(self, to: str, body: str, *, preview_url: bool = False) -> None:
-        """Send ``body`` to the WhatsApp number ``to``. Long replies are split."""
-        chunks = split_text(body)
+        """Send ``body`` to the WhatsApp number ``to``.
+
+        Long replies are split - first on the API limit, then one message per
+        paragraph - so a big answer lands as a few tidy bubbles.
+        """
+        chunks = to_messages(body)
         if not chunks:
             return
 
         recipient = _normalize_phone(to)
         if len(chunks) > 1:
             logger.info(
-                "[ycloud] reply to %s is %d chars - sending it in %d chunks",
+                "[ycloud] reply to %s is %d chars - sending it in %d messages",
                 recipient,
                 len(body),
                 len(chunks),
