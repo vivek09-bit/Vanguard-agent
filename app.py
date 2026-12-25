@@ -25,6 +25,7 @@ from typing import Any
 from flask import Flask, Response, jsonify, request
 
 from bot.config import ConfigError, Settings, load_settings
+from bot.batcher import MessageBatcher
 from bot.credibility import CredibilityStore
 from bot.llm import LLMError
 from bot.memory import ConversationStore, SeenMessages
@@ -98,6 +99,16 @@ def create_app(settings: Settings | None = None) -> Flask:
     )
     seen = SeenMessages()
     reminder_stop = threading.Event()
+
+    # Coalesce rapid same-sender messages into a single batched reply.
+    # Each flush calls _respond_batch, which answers the whole burst with one
+    # WhatsApp message instead of one reply per inbound.
+    batcher = MessageBatcher(
+        _make_batch_flush(settings, profile, whatsapp, llm, conversations, store),
+        quiet_seconds=settings.batch_quiet_seconds,
+        max_batch=settings.batch_max_messages,
+        max_wait_seconds=settings.batch_max_wait_seconds,
+    )
 
     # Background worker that fires any pending reminder whose due time has
     # passed (within the 24-hour WhatsApp window).
@@ -238,13 +249,9 @@ def create_app(settings: Settings | None = None) -> Flask:
                 "text" if text is not None else f"unsupported:{detail.get('type')}",
                 text or "<no text>",
             )
-            # Answer off-thread so we return 200 immediately.
-            threading.Thread(
-                target=_respond,
-                args=(settings, profile, whatsapp, llm, conversations, store, sender, message_id, text),
-                name=f"reply-{sender}",
-                daemon=True,
-            ).start()
+            # Buffer this message; the batcher replies once after the sender
+            # pauses (or hits the batch cap). No per-message thread here.
+            batcher.enqueue(sender, text)
 
         return Response("ok", status=200)
 
@@ -264,6 +271,38 @@ def _make_send_fn(whatsapp: YCloudClient):
         whatsapp.send_text(phone, text)
 
     return _send
+
+
+def _make_batch_flush(
+    settings: Settings,
+    profile: BaseProfile,
+    whatsapp: YCloudClient,
+    llm: "ModelRouter",
+    conversations: ConversationStore,
+    store: Store,
+):
+    """Build the batcher's flush callback.
+
+    The callback receives ``(sender, texts)`` where ``texts`` is every message
+    the sender typed during one quiet window. It answers the whole batch with
+    a **single** WhatsApp reply (via :func:`_respond_batch`), so a burst of
+    "hi", "are you free?", "let's go on a trip" produces one coherent response
+    instead of three.
+    """
+
+    def _flush(sender: str, texts: list[str]) -> None:
+        _respond_batch(
+            settings=settings,
+            profile=profile,
+            whatsapp=whatsapp,
+            llm=llm,
+            conversations=conversations,
+            store=store,
+            sender=sender,
+            texts=texts,
+        )
+
+    return _flush
 
 
 def _save_conversation(store: Store, sender: str, text: str, answer: str) -> None:
@@ -588,7 +627,7 @@ def _handle_lead(sender: str, raw: str, store: Store) -> str:
     )
 
 
-def _respond(
+def _respond_batch(
     settings: Settings,
     profile: BaseProfile,
     whatsapp: YCloudClient,
@@ -596,17 +635,89 @@ def _respond(
     conversations: ConversationStore,
     store: Store,
     sender: str,
-    message_id: str,
-    text: str | None,
+    texts: list[str],
 ) -> None:
-    """Handle one incoming message: commands, history, model call, reply."""
+    """Answer a batch of rapid same-sender messages with ONE reply.
+
+    ``texts`` is every message the sender typed during a quiet window,
+    oldest first. Media/unsupported messages arrive as ``None`` and are
+    rendered as an inline marker. Commands (``/reset``, ``/lead``, etc.) are
+    still honored - if the *latest* message is a command, we run just that
+    command; otherwise the whole batch is treated as conversation.
+    """
     try:
-        if text is None:
-            logger.info("[reply] %s sent unsupported (media) text", sender)
-            whatsapp.send_text(sender, profile.unsupported_text)
+        # Drop empties but keep a marker for None (media) so the LLM can
+        # acknowledge it. ``texts`` here is already de-duped by the batcher.
+        cleaned = [(t if t is not None else "[media]") for t in texts]
+        # Trim leading empty strings so a burst of empty messages can't feed
+        # the model nothing.
+        while cleaned and cleaned[0].strip() == "":
+            cleaned.pop(0)
+        if not cleaned:
+            logger.debug("[batch] %s sent only empty messages, nothing to answer", sender)
             return
 
-        text = text.strip()
+        # If the most recent message is a command, handle just that one -
+        # batching a "/reset" with prior chatter would be wrong.
+        last_raw = texts[-1].strip() if texts[-1] else ""
+        last_cmd = last_raw.lower()
+        if last_cmd in RESET_COMMANDS or last_cmd in HELP_COMMANDS \
+                or last_cmd.startswith("/remind") or last_cmd in ("/reminders", "/conversations", "/leads", "/sync") \
+                or last_cmd.startswith("/lead ") or last_cmd in profile.custom_commands:
+            logger.info("[batch] %s: last msg is a command %r, handling solo", sender, last_raw)
+            _respond_batch(
+                settings=settings,
+                profile=profile,
+                whatsapp=whatsapp,
+                llm=llm,
+                conversations=conversations,
+                store=store,
+                sender=sender,
+                texts=[texts[-1]],
+            )
+            return
+
+        # Combine the burst into a single customer turn so the model sees
+        # "hi / are you free / let's go on a trip" as one request to answer.
+        joined = " / ".join(t for t in cleaned if t.strip())
+        logger.info("[batch] %s: answering %d message(s) as one: %s", sender, len(cleaned), joined[:200])
+
+        _respond_single(
+            settings=settings,
+            profile=profile,
+            whatsapp=whatsapp,
+            llm=llm,
+            conversations=conversations,
+            store=store,
+            sender=sender,
+            text=joined,
+            message_ids=len(cleaned),
+        )
+
+    except YCloudError as exc:
+        logger.error("[ycloud] COULD NOT REPLY to %s: %s", sender, exc)
+    except Exception:  # pragma: no cover - defensive, keeps the thread from dying loudly
+        logger.exception("Unhandled error while replying to %s", sender)
+
+
+def _respond_single(
+    settings: Settings,
+    profile: BaseProfile,
+    whatsapp: YCloudClient,
+    llm: "ModelRouter",
+    conversations: ConversationStore,
+    store: Store,
+    sender: str,
+    text: str,
+    message_ids: int = 1,
+) -> None:
+    """Run the command handling + model call + reply for one logical turn.
+
+    ``text`` may be a combined batch (multiple original messages joined).
+    ``message_ids`` is only used for logging.
+    """
+    try:
+        text = (text or "").strip()
         if not text:
             return
 

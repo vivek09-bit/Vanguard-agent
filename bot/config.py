@@ -79,6 +79,13 @@ class Settings:
     session_ttl_seconds: int
     max_conversations: int
 
+    # Message batching (debounce) - coalesce rapid same-sender messages into
+    # one reply. Quiet period before a batch flushes, cap on batch size, and
+    # an absolute max wait so a slow trickle can't hold a reply hostage.
+    batch_quiet_seconds: float
+    batch_max_messages: int
+    batch_max_wait_seconds: float
+
     # Server
     host: str
     port: int
@@ -198,6 +205,11 @@ def load_settings() -> Settings:
     if max_conversations < 1:
         problems.append("  - MAX_CONVERSATIONS must be at least 1")
 
+    # Message batching (debounce) knobs - all optional, sensible defaults.
+    batch_quiet_seconds = _float("BATCH_QUIET_SECONDS", 4.0)
+    batch_max_messages = _int("BATCH_MAX_MESSAGES", 10)
+    batch_max_wait_seconds = _float("BATCH_MAX_WAIT_SECONDS", 30.0)
+
     port = _int("PORT", 5000)
     if not 1 <= port <= 65535:
         problems.append("  - PORT must be between 1 and 65535")
@@ -231,6 +243,9 @@ def load_settings() -> Settings:
         max_history_messages=max_history_messages,
         session_ttl_seconds=_int("SESSION_TTL_MINUTES", 180) * 60,
         max_conversations=max_conversations,
+        batch_quiet_seconds=batch_quiet_seconds,
+        batch_max_messages=batch_max_messages,
+        batch_max_wait_seconds=batch_max_wait_seconds,
         host=_raw("HOST") or "0.0.0.0",
         port=port,
         request_timeout=_float("REQUEST_TIMEOUT", 30.0),
