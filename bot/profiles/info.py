@@ -107,6 +107,16 @@ ROUTER_SYSTEM_PROMPT = (
 #: Topic keys the router is allowed to tag.
 DETAIL_TOPICS = ("about", "services", "pricing", "booking", "contact")
 
+#: Topics that are sent **verbatim** (the exact CONTENT block, never
+#: summarised by the model) and then followed by one short LLM-written
+#: personalization line. These are the long structured lists where
+#: compression/truncation loses the tier/price detail.
+VERBATIM_TOPICS = ("services", "pricing")
+
+#: Topics that get a normal short grounded answer (the model condenses the
+#: block into 2-4 lines - fine for contact/booking/about).
+#: (Everything in DETAIL_TOPICS that is not in VERBATIM_TOPICS.)
+
 #: The single source of truth. Each value is the body that gets injected into
 #: the detail prompt when that topic is requested.
 CONTENT: dict[str, str] = {
@@ -230,6 +240,64 @@ def detail_prompt_for(
         system = ROUTER_SYSTEM_PROMPT
 
     user = f"Customer just asked: {customer_message}\n\nAnswer that now."
+    return system, user
+
+
+def verbatim_content(topics: list[str]) -> str:
+    """Return the exact CONTENT block(s) for ``topics`` joined verbatim.
+
+    For topics in :data:`VERBATIM_TOPICS` (services / pricing) we send the
+    block as-written - no LLM summarization - so the full tier/price list
+    always reaches the customer. If no requested topic has a block, returns
+    ``""`` so the caller falls back to the normal detail call.
+    """
+    blocks: list[str] = []
+    for topic in topics:
+        key = topic.strip().lower()
+        if key in CONTENT:
+            blocks.append(CONTENT[key])
+    return "\n\n".join(blocks)
+
+
+def personalize_prompt(
+    topics: list[str],
+    customer_message: str,
+    verbatim_body: str,
+) -> tuple[str, str]:
+    """Build the short, grounded **personalization line** that follows the
+    verbatim block.
+
+    The model writes ONLY a 1-2 sentence opener + recommendation that ties
+    the customer's *specific* question to the tiers already sent - it must
+    not restate the whole list or invent any number. This keeps the reply
+    feeling personal (not a copy-paste) while the facts stay verbatim above.
+    """
+    topic_list = ", ".join(t.strip().lower() for t in topics)
+    system = (
+        "ROLE\n"
+        "You are a warm, concise WhatsApp sales assistant for an agency that "
+        "builds AI chat agents for other businesses.\n\n"
+        "TASK\n"
+        "The customer just received our full " + topic_list + " details "
+        "(the BUSINESS FACTS below). Write ONLY a short personalized closing "
+        "line - 1 to 2 sentences - that:\n"
+        "- acknowledges what THEY specifically asked (mirror their wording),\n"
+        "- recommends the most relevant tier for their stated need,\n"
+        "- ends with one clear next step (book a call / see pricing).\n\n"
+        "RULES\n"
+        "- Do NOT repeat the full list. Only reference a tier/feature that "
+        "appears in the BUSINESS FACTS.\n"
+        "- Any number you mention must appear verbatim in the BUSINESS FACTS; "
+        "otherwise say it will be confirmed on the call.\n"
+        "- Mirror the customer's language (English / Hindi / Hinglish).\n"
+        "- Keep it to 1-2 short WhatsApp lines, light formatting only.\n\n"
+        "BUSINESS FACTS\n"
+        + verbatim_body
+    )
+    user = (
+        f"Customer's exact question: {customer_message}\n\n"
+        "Write ONLY that 1-2 sentence personalized closing line now."
+    )
     return system, user
 
 

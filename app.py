@@ -369,6 +369,50 @@ def _detail_answer(
     return llm.reply(system_prompt, detail_history)
 
 
+def _verbatim_detail_answer(
+    llm: "ModelRouter",
+    settings: Settings,
+    topics: list[str],
+    customer_message: str,
+    history: list[dict[str, str]],
+) -> str:
+    """Send the services/pricing block VERBATIM, then a short LLM-written
+    personalization line.
+
+    Used when the resolved topics are structured lists (``services`` /
+    ``pricing``) that must not be summarized or truncated. The full content
+    block is sent as-is (so every tier/price line reaches the customer), and
+    a single cheap LLM call writes a 1-2 sentence line that ties it to the
+    customer's specific question and recommends the right tier + next step.
+    """
+    body = profile_info.verbatim_content(topics)
+    if not body:
+        # No verbatim block for these topics - fall back to the normal call.
+        return _detail_answer(llm, settings, topics, customer_message, history)
+
+    # Part 1: the exact content block, unchanged.
+    result = body.strip()
+
+    # Part 2: one short grounded personalization line (optional - a failure
+    # must not break the main reply; the verbatim block is already sent).
+    try:
+        system_prompt, user_msg = profile_info.personalize_prompt(
+            topics, customer_message, body
+        )
+        personal = llm.reply(system_prompt, [{"role": "user", "content": user_msg}])
+        if personal and personal.strip():
+            result = f"{result}\n\n{personal.strip()}"
+    except (LLMError, AllProvidersError):
+        logger.warning("[detail] personalization line failed; sending verbatim block only")
+
+    logger.info(
+        "[detail] topics=%s: verbatim block (%d chars) + personalized line",
+        topics,
+        len(body),
+    )
+    return result
+
+
 def _resolve_detail_topics(
     llm: "ModelRouter",
     router_answer: str,
@@ -824,10 +868,21 @@ def _respond_single(
                 except Exception as e:
                     logger.warning("[lead] Failed to capture booking intent: %s", e)
 
+            # Structured lists (services / pricing) go out verbatim + a
+            # short personalized line; everything else uses the grounded
+            # summarizing detail call.
+            verbatim_topics = [
+                t for t in detail_topics if t in profile_info.VERBATIM_TOPICS
+            ]
             try:
-                answer = _detail_answer(
-                    llm, settings, detail_topics, text, conversations.history(sender)
-                )
+                if verbatim_topics:
+                    answer = _verbatim_detail_answer(
+                        llm, settings, verbatim_topics, text, conversations.history(sender)
+                    )
+                else:
+                    answer = _detail_answer(
+                        llm, settings, detail_topics, text, conversations.history(sender)
+                    )
             except (LLMError, AllProvidersError) as exc:
                 logger.error("[detail] FAILED for %s: %s", sender, exc)
                 answer = profile.fallback_text
